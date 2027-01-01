@@ -1,0 +1,226 @@
+name: MonsterBlock daily maintenance
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '17 8 * * *'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: monsterblock-maintenance
+  cancel-in-progress: false
+
+jobs:
+  maintain:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - name: Validate and maintain
+        shell: bash
+        run: |
+          python3 - <<'PYTHON'
+          import datetime as dt
+          import hashlib
+          import json
+          import os
+          import re
+          from pathlib import Path
+          from urllib.request import Request, urlopen
+
+          ROOT = Path(".")
+          LIVE = ROOT / "monsterblock.txt"
+          DIR = ROOT / "maintenance"
+          SEED = DIR / "approved-domains.txt"
+          STATE = DIR / "state.json"
+          REPORT = DIR / "review-candidates.md"
+          BASELINE_SHA = "6161f7444eccc87128475d4fddbf60e0f7460811f2225999e39c6900b4756935"
+          REGISTRY = "https://adguardteam.github.io/HostlistsRegistry/assets/"
+          SOURCES = (
+              (51, "HaGeZi's Pro++ Blocklist", 200000),
+              (1, "AdGuard DNS filter", 140000),
+              (27, "OISD Blocklist Big", 140000),
+          )
+          # These are excluded from discovery and approval, not DNS allowlist rules.
+          PROTECTED = set("""
+          s.youtube.com redirector.googlevideo.com quantcast.com
+          eu.posthog.com us.i.posthog.com bnc.lt connect.facebook.net
+          i.instagram.com widgets.pinterest.com xp.apple.com ngfts.lge.com
+          cdn.cookielaw.org consent.trustarc.com cdn.privacy-mgmt.com
+          cdn.optimizely.com cdn.dynamicyield.com clientstream.launchdarkly.com
+          click.mailchimp.com cdn.onesignal.com api.onesignal.com
+          static.klaviyo.com ssl.p.jwpcdn.com vid.connatix.com
+          ec2-44-233-143-239.us-west-2.compute.amazonaws.com
+          sanalytics.verizon.com supportmetrics.apple.com
+          """.split())
+          DOMAIN = re.compile(r"(?:[a-z0-9_](?:[a-z0-9_-]{0,61}[a-z0-9_])?\.)+[a-z0-9_](?:[a-z0-9_-]{0,61}[a-z0-9_])?\Z")
+          BLOCK = re.compile(r"\|\|([^\^]+)\^\Z")
+          EXCEPTION = re.compile(r"@@\|\|([^\^]+)\^(?:\$.*)?\Z")
+          MAX_BYTES = 25_000_000
+
+          def sha(data):
+              return hashlib.sha256(data).hexdigest()
+
+          def valid_domain(d):
+              return len(d) <= 253 and bool(DOMAIN.fullmatch(d))
+
+          def parse_exact(data):
+              result = set()
+              for line in data.decode("utf-8-sig").splitlines():
+                  s = line.strip()
+                  if not s or s.startswith(("!", "#")):
+                      continue
+                  if not valid_domain(s) or s in result:
+                      raise ValueError(f"Malformed or duplicate exact host: {s!r}")
+                  result.add(s)
+              if not result:
+                  raise ValueError("Empty blocklist")
+              return result
+
+          def ancestors(d):
+              labels = d.split(".")
+              return (".".join(labels[i:]) for i in range(len(labels)-1))
+
+          def covered(d, domains):
+              return any(x in domains for x in ancestors(d))
+
+          def source_data(filter_id, title, minimum):
+              url = REGISTRY + f"filter_{filter_id}.txt"
+              req = Request(url, headers={"User-Agent": "MonsterBlock-maintenance/1.0"})
+              with urlopen(req, timeout=60) as resp:
+                  if not resp.geturl().startswith(REGISTRY):
+                      raise ValueError("Unexpected source redirect")
+                  data = resp.read(MAX_BYTES + 1)
+              if len(data) > MAX_BYTES:
+                  raise ValueError(f"Source {filter_id} too large")
+              lines = data.decode("utf-8-sig").splitlines()
+              if f"! Title: {title}".casefold() not in [s.strip().casefold() for s in lines[:30]]:
+                  raise ValueError(f"Unexpected source title: {filter_id}")
+              blocks, exceptions = set(), set()
+              unsupported = 0
+              for line in lines:
+                  s = line.strip()
+                  if not s or s.startswith(("!", "#")):
+                      continue
+                  m = BLOCK.fullmatch(s)
+                  e = EXCEPTION.fullmatch(s)
+                  if m and valid_domain(m[1].lower()):
+                      blocks.add(m[1].lower())
+                  elif e and valid_domain(e[1].lower()):
+                      exceptions.add(e[1].lower())
+                  else:
+                      unsupported += 1
+              if len(blocks) < minimum or len(blocks) > 1_500_000:
+                  raise ValueError(f"Unexpected rule count for {filter_id}: {len(blocks)}")
+              return blocks, exceptions, unsupported
+
+          def lines_file(items, header=""):
+              return (header + "\n".join(sorted(items)) + "\n").encode()
+
+          def main():
+              today = dt.datetime.now(dt.timezone.utc).date()
+              current_bytes = LIVE.read_bytes()
+              current = parse_exact(current_bytes)
+              if SEED.exists() != STATE.exists():
+                  raise ValueError("Partial maintenance state; inspect repository before retry")
+              if SEED.exists():
+                  approved = parse_exact(SEED.read_bytes())
+                  state = json.loads(STATE.read_text())
+                  if state["published_sha"] != sha(current_bytes):
+                      raise ValueError("Live file edited outside workflow. Edit maintenance/approved-domains.txt instead.")
+              else:
+                  if sha(current_bytes) != BASELINE_SHA or len(current) != 8758:
+                      raise ValueError("Bootstrap requires the validated v1.1 file (8758 entries and matching SHA256).")
+                  approved = current.copy()
+                  state = {"overlap": {}}
+              if PROTECTED.intersection(approved):
+                  raise ValueError("Approved source contains a compatibility-sensitive hostname")
+              # Every source must pass before anything is written.
+              base, base_exceptions, base_other = source_data(*SOURCES[0])
+              adg, adg_exceptions, _ = source_data(*SOURCES[1])
+              oisd, oisd_exceptions, _ = source_data(*SOURCES[2])
+              old_counts = state.get("source_counts")
+              counts = [len(base), len(adg), len(oisd)]
+              if old_counts and any(not 0.75 * a <= b <= 1.25 * a for a, b in zip(old_counts, counts)):
+                  raise ValueError("Upstream rule-count change exceeds 25%; refusing automatic publication")
+              overlap = {}
+              # Only prune after seven distinct daily observations, and never when
+              # the base has unsupported syntax or a related exception. Retain a
+              # reviewed seed so a domain is restored if coverage later disappears.
+              for d in approved:
+                  if base_other or not covered(d, base) or covered(d, base_exceptions):
+                      continue
+                  previous = state.get("overlap", {}).get(d)
+                  n = 1
+                  if previous:
+                      days = (today - dt.date.fromisoformat(previous["date"])).days
+                      if days == 0:
+                          n = previous["count"]
+                      elif days == 1:
+                          n = min(7, previous["count"] + 1)
+                  overlap[d] = {"date": today.isoformat(), "count": n}
+              redundant = {d for d, info in overlap.items() if info["count"] >= 7}
+              live = approved - redundant
+              if not live or len(current - live) > max(100, len(current) // 10):
+                  raise ValueError("Abnormally large live-list removal; manual review required")
+              # Agreement is a discovery signal only, NOT authorization to block.
+              candidates = {d for d in adg & oisd if d not in approved
+                            and d not in PROTECTED and not covered(d, base)
+                            and not covered(d, adg_exceptions | oisd_exceptions | base_exceptions)}
+              conflicts = {d for d in approved if covered(d, adg_exceptions | oisd_exceptions | base_exceptions)}
+              report = ("# MonsterBlock maintenance review -- NOT a DNS blocklist\n"
+                        "# All items below require human review before promotion.\n"
+                        f"# Candidate count: {len(candidates)}\n"
+                        "# Candidates: exact agreement in two sources, absent from HaGeZi coverage.\n"
+                        + "\n".join("- `"+d+"`" for d in sorted(candidates))
+                        + f"\n\n# Approved hosts with new source exception signals: {len(conflicts)}\n"
+                        + "\n".join("- `"+d+"`" for d in sorted(conflicts)) + "\n")
+              if live != current:
+                  header = ("! Title: MonsterBlock Supplemental - maintained v1.1 baseline\n"
+                            f"! Date: {today.isoformat()} UTC\n"
+                            "! Companion to HaGeZi Pro++ (registry filter 51).\n"
+                            "! Exact-host rules only; generated solely from the approved pool.\n"
+                            "! No automatic addition of unreviewed candidates; no DNS exceptions.\n"
+                            "! Sources: https://adguardteam.github.io/HostlistsRegistry/assets/filter_51.txt\n"
+                            "!          https://adguardteam.github.io/HostlistsRegistry/assets/filter_1.txt\n"
+                            "!          https://adguardteam.github.io/HostlistsRegistry/assets/filter_27.txt\n"
+                            f"! Entries: {len(live)}\n")
+                  output = lines_file(live, header)
+              else:
+                  output = current_bytes
+              next_state = {"published_sha": sha(output), "source_counts": counts, "overlap": overlap}
+              # No network or parsing operations after writing starts.
+              DIR.mkdir(exist_ok=True)
+              if not SEED.exists():
+                  SEED.write_bytes(lines_file(approved, "# Reviewed exact hostnames; add only after compatibility review.\n"))
+              REPORT.write_text(report, encoding="utf-8")
+              STATE.write_text(json.dumps(next_state, sort_keys=True, indent=2)+"\n", encoding="utf-8")
+              if output != current_bytes:
+                  LIVE.write_bytes(output)
+              summary = (f"Approved: {len(approved)}; live: {len(live)}; duplicate coverage confirmed: "
+                         f"{len(redundant)}; unapproved candidates: {len(candidates)}; "
+                         f"exception signals: {len(conflicts)}.")
+              print(summary)
+              if os.environ.get("GITHUB_STEP_SUMMARY"):
+                  with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as f:
+                      f.write(summary + "\n\nSee maintenance/review-candidates.md for review.\n")
+
+          if __name__ == "__main__":
+              main()
+          PYTHON
+      - name: Commit validated changes
+        shell: bash
+        run: |
+          git add -- monsterblock.txt maintenance/approved-domains.txt maintenance/state.json maintenance/review-candidates.md
+          if git diff --cached --quiet; then
+            echo "No changes."
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -m "MonsterBlock: daily maintenance"
+          git push origin HEAD:main
