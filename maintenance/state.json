@@ -1,9 +1,66 @@
 {
-  "overlap": {},
+  "overlap": {
+    "awvqeocwmrzvb.site": {
+      "count": 1,
+      "date": "2027-01-01"
+    },
+    "bcghtafxtlrdu.website": {
+      "count": 1,
+      "date": "2027-01-01"
+    },
+    "biberonsirebuba.cfd": {
+      "count": 1,
+      "date": "2027-01-01"
+    },
+    "echidna.honeybadger.io": {
+      "count": 1,
+      "date": "2027-01-01"
+    },
+    "fetose.xyz": {
+      "count": 1,
+      "date": "2027-01-01"
+    },
+    "fjlinqbknzoqc.site": {
+      "count": 1,
+      "date": "2027-01-01"
+    },
+    "fossilsdorbug.com": {
+      "count": 1,
+      "date": "2027-01-01"
+    },
+    "gwlcoourxqvpk.site": {
+      "count": 1,
+      "date": "2027-01-01"
+    },
+    "host40x.cfd": {
+      "count": 1,
+      "date": "2027-01-01"
+    },
+    "qmcttvwtdhmge.website": {
+      "count": 1,
+      "date": "2027-01-01"
+    },
+    "rummierinhaled.com": {
+      "count": 1,
+      "date": "2027-01-01"
+    },
+    "slaggedbalai.com": {
+      "count": 1,
+      "date": "2027-01-01"
+    },
+    "svqelotwhmckd.website": {
+      "count": 1,
+      "date": "2027-01-01"
+    },
+    "xuwbefdirnooa.online": {
+      "count": 1,
+      "date": "2027-01-01"
+    }
+  },
   "published_sha": "6161f7444eccc87128475d4fddbf60e0f7460811f2225999e39c6900b4756935",
   "source_counts": [
-    285410,
-    212466,
-    220979
+    285257,
+    212673,
+    212749
   ]
 }
